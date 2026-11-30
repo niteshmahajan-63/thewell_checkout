@@ -1,6 +1,14 @@
 import { Injectable, Logger } from "@nestjs/common";
 import Stripe from 'stripe';
 
+/** metadata.source on invoices created by the surcharge flow; only these are reused as the due invoice. */
+export const INVOICE_SOURCE_TAG = 'checkout-surcharge';
+
+export interface InvoiceLine {
+    amount: number;
+    description: string;
+}
+
 @Injectable()
 export class StripeService {
     private readonly logger = new Logger(StripeService.name);
@@ -52,126 +60,265 @@ export class StripeService {
         }
     }
 
-    async createCheckoutPaymentIntent(record: Record<string, any>) {
-        if (record.Invoice_Type == "Only Placement Fee" || record.Invoice_Type == "Only Setup Fee" || record.Invoice_Type == "Retainer Fee") {
+    /** Methods allowed per payment kind. Bank transfer cannot be saved for later charges, so only one-time payments offer it. */
+    static paymentMethodTypes(withBankTransfer: boolean): Stripe.InvoiceCreateParams.PaymentSettings.PaymentMethodType[] {
+        return withBankTransfer ? ['card', 'us_bank_account', 'customer_balance'] : ['card', 'us_bank_account'];
+    }
+
+    private static readonly CUSTOMER_BALANCE_OPTIONS = {
+        bank_transfer: { type: 'us_bank_transfer' as const },
+        funding_type: 'bank_transfer' as const,
+    };
+
+    /**
+     * Creates and finalizes a one-time checkout invoice: the given lines plus, when there is one,
+     * a separate credit card surcharge line. It is paid by our own PaymentIntent
+     * (createAttachedPaymentIntent), so Stripe does not auto-advance it. Amounts are in cents.
+     */
+    async createSurchargedInvoice(params: {
+        recordId: string;
+        customerId: string;
+        lines: InvoiceLine[];
+        surcharge: number;
+        surchargeRate: number | null;
+        yeeldTransactionId: string | null;
+        withBankTransfer: boolean;
+    }): Promise<Stripe.Invoice> {
+        const { recordId, customerId, lines, surcharge, surchargeRate, yeeldTransactionId, withBankTransfer } = params;
+        try {
             const invoice = await this.stripe.invoices.create({
-                customer: record.Stripe_Customer_ID,
+                customer: customerId,
                 collection_method: 'send_invoice',
                 days_until_due: 0,
+                auto_advance: false,
+                metadata: StripeService.invoiceMetadata(recordId, yeeldTransactionId),
                 payment_settings: {
-                    payment_method_types: ['card', 'us_bank_account', 'customer_balance'],
-                    payment_method_options: {
-                        customer_balance: {
-                            bank_transfer: {
-                                type: 'us_bank_transfer'
-                            },
-                            funding_type: 'bank_transfer'
-                        }
-                    }
-                }
-            });
-
-            if (invoice) {
-                for (const item of record.Invoiced_Items || []) {
-                    await this.stripe.invoiceItems.create({
-                        customer: record.Stripe_Customer_ID,
-                        invoice: invoice.id,
-                        amount: item.Amount * 100,
-                        description: `${item.Product_Name.toUpperCase()} (${item.Product_Description})`,
-                    });
-                }
-
-                const finalizedInvoice = await this.stripe.invoices.finalizeInvoice(invoice.id, {
-                    expand: ['confirmation_secret'],
-                });
-
-                if (finalizedInvoice) {
-                    const client_secret = finalizedInvoice.confirmation_secret.client_secret;
-
-                    return {
-                        client_secret: client_secret,
-                        invoice_id: invoice.id,
-                    };
-                } else {
-                    throw new Error('Failed to finalize invoice');
-                }
-            } else {
-                throw new Error('Failed to create invoice');
-            }
-        } else if (record.Invoice_Type == "Only Monthly Subscription") {
-            const subscription = await this.stripe.subscriptions.create({
-                customer: record.Stripe_Customer_ID,
-                items: record.Invoiced_Items.map((item) => ({
-                    price: item.Stripe_Price_ID,
-                    quantity: parseInt(item.Quantity) || 1,
-                })),
-                payment_behavior: "default_incomplete",
-                payment_settings: {
-                    payment_method_types: ["card", "us_bank_account"],
-                    save_default_payment_method: "on_subscription",
+                    payment_method_types: StripeService.paymentMethodTypes(withBankTransfer),
+                    ...(withBankTransfer ? { payment_method_options: { customer_balance: StripeService.CUSTOMER_BALANCE_OPTIONS } } : {}),
                 },
-                collection_method: "charge_automatically",
-                expand: ['latest_invoice.confirmation_secret'],
             });
+
+            for (const line of lines) {
+                await this.stripe.invoiceItems.create({
+                    customer: customerId,
+                    amount: line.amount,
+                    currency: 'usd',
+                    invoice: invoice.id,
+                    description: line.description,
+                });
+            }
+
+            if (surcharge > 0) {
+                await this.stripe.invoiceItems.create({
+                    customer: customerId,
+                    amount: surcharge,
+                    currency: 'usd',
+                    invoice: invoice.id,
+                    description: StripeService.surchargeDescription(surchargeRate),
+                });
+            }
+
+            return await this.stripe.invoices.finalizeInvoice(invoice.id, { auto_advance: false });
+        } catch (error) {
+            throw new Error(`Failed to create invoice: ${error.message}`);
+        }
+    }
+
+    /**
+     * Creates an unconfirmed PaymentIntent for the invoice total and attaches it to the invoice,
+     * so the invoice is marked paid when the PaymentIntent succeeds. `saveForLater` keeps the
+     * payment method for the scheduled subscription that follows a one-time setup fee.
+     */
+    async createAttachedPaymentIntent(
+        invoice: Stripe.Invoice,
+        recordId: string,
+        yeeldTransactionId: string | null,
+        options: { withBankTransfer: boolean; saveForLater: boolean },
+    ): Promise<Stripe.PaymentIntent> {
+        try {
+            const paymentIntent = await this.stripe.paymentIntents.create({
+                amount: invoice.amount_due,
+                currency: 'usd',
+                customer: typeof invoice.customer === 'string' ? invoice.customer : invoice.customer.id,
+                payment_method_types: StripeService.paymentMethodTypes(options.withBankTransfer),
+                ...(options.withBankTransfer ? { payment_method_options: { customer_balance: StripeService.CUSTOMER_BALANCE_OPTIONS } } : {}),
+                ...(options.saveForLater ? { setup_future_usage: 'off_session' as const } : {}),
+                metadata: {
+                    recordId: recordId,
+                    invoiceId: invoice.id,
+                    ...(yeeldTransactionId ? { yeeldTransactionId } : {}),
+                },
+            });
+
+            await this.stripe.invoices.attachPayment(invoice.id, { payment_intent: paymentIntent.id });
+
+            return paymentIntent;
+        } catch (error) {
+            throw new Error(`Failed to create payment intent: ${error.message}`);
+        }
+    }
+
+    /**
+     * Creates an incomplete monthly subscription whose first invoice carries the credit card surcharge.
+     * The surcharge is a pending invoice item, which Stripe pulls into the subscription's first invoice
+     * only, so renewals are never surcharged. The first invoice is tagged like one-time invoices.
+     */
+    async createSurchargedSubscription(params: {
+        recordId: string;
+        customerId: string;
+        items: { price: string; quantity: number }[];
+        surcharge: number;
+        surchargeRate: number | null;
+        yeeldTransactionId: string | null;
+    }): Promise<{ subscription: Stripe.Subscription; invoice: Stripe.Invoice }> {
+        const { recordId, customerId, items, surcharge, surchargeRate, yeeldTransactionId } = params;
+        let surchargeItemId: string | null = null;
+        try {
+            if (surcharge > 0) {
+                const surchargeItem = await this.stripe.invoiceItems.create({
+                    customer: customerId,
+                    amount: surcharge,
+                    currency: 'usd',
+                    description: StripeService.surchargeDescription(surchargeRate),
+                    metadata: { recordId },
+                });
+                surchargeItemId = surchargeItem.id;
+            }
+
+            const subscription = await this.stripe.subscriptions.create({
+                customer: customerId,
+                items,
+                payment_behavior: 'default_incomplete',
+                payment_settings: {
+                    payment_method_types: StripeService.paymentMethodTypes(false),
+                    save_default_payment_method: 'on_subscription',
+                },
+                collection_method: 'charge_automatically',
+                metadata: { recordId },
+                expand: ['latest_invoice'],
+            });
+            surchargeItemId = null;
 
             const latestInvoice = subscription.latest_invoice as Stripe.Invoice;
-
-            return {
-                client_secret: latestInvoice.confirmation_secret.client_secret,
-                subscription_id: subscription.id,
-                invoice_id: latestInvoice.id,
-            };
-
-        } else if (record.Invoice_Type == "Both One-Time and Subscription") {
-            const setupItem = record.Invoiced_Items.find(i => i.Frequency === "One-Time");
-
-            let invoice = await this.stripe.invoices.create({
-                customer: record.Stripe_Customer_ID,
-                collection_method: 'charge_automatically',
-                payment_settings: {
-                    payment_method_types: ['card', 'us_bank_account'],
-                }
+            const invoice = await this.stripe.invoices.update(latestInvoice.id, {
+                metadata: StripeService.invoiceMetadata(recordId, yeeldTransactionId),
             });
-
-            if (invoice) {
-                await this.stripe.invoiceItems.create({
-                    customer: record.Stripe_Customer_ID,
-                    invoice: invoice.id,
-                    amount: setupItem.Amount * 100,
-                    description: `${setupItem.Product_Name.toUpperCase()} (${setupItem.Product_Description})`,
-                });
-
-                let paymentIntent = await this.stripe.paymentIntents.create({
-                    customer: record.Stripe_Customer_ID,
-                    amount: setupItem.Amount * 100,
-                    currency: 'usd',
-                    setup_future_usage: 'off_session',
-                    confirmation_method: 'automatic',
-                    payment_method_types: ['card', 'us_bank_account'],
-                });
-
-                await this.stripe.invoices.finalizeInvoice(invoice.id, {
-                    expand: ['confirmation_secret'],
-                });
-                
-                invoice = await this.stripe.invoices.attachPayment(
-                    invoice.id,
-                    {
-                        payment_intent: paymentIntent.id,
-                        expand: ['payments'],
-                    }
-                );
-
-                return {
-                    client_secret: paymentIntent.client_secret,
-                    invoice_id: invoice.id,
-                };
-            } else {
-                throw new Error('Failed to create invoice');
+            return { subscription, invoice };
+        } catch (error) {
+            if (surchargeItemId) {
+                // Never leave a stray pending surcharge that a later invoice would pick up.
+                await this.stripe.invoiceItems.del(surchargeItemId).catch(() => undefined);
             }
-        } else {
-            throw new Error("Invalid Invoice Type");
+            throw new Error(`Failed to create subscription: ${error.message}`);
         }
+    }
+
+    /** Unit price of a Stripe Price in cents (monthly subscription items). */
+    async getPriceUnitAmount(priceId: string): Promise<number> {
+        try {
+            const price = await this.stripe.prices.retrieve(priceId);
+            if (price.unit_amount === null) {
+                throw new Error(`Price ${priceId} has no unit amount`);
+            }
+            return price.unit_amount;
+        } catch (error) {
+            throw new Error(`Failed to retrieve price: ${error.message}`);
+        }
+    }
+
+    /** The PaymentIntent Stripe created for an invoice (subscription invoices), if any. */
+    async getInvoicePaymentIntent(invoiceId: string): Promise<Stripe.PaymentIntent | null> {
+        try {
+            const invoice = await this.stripe.invoices.retrieve(invoiceId, { expand: ['payments'] });
+            const payment = invoice.payments?.data?.find((p) => p.payment?.payment_intent);
+            const paymentIntent = payment?.payment?.payment_intent;
+            if (!paymentIntent) {
+                return null;
+            }
+            return typeof paymentIntent === 'string' ? await this.stripe.paymentIntents.retrieve(paymentIntent) : paymentIntent;
+        } catch (error) {
+            throw new Error(`Failed to retrieve invoice payment: ${error.message}`);
+        }
+    }
+
+    /** Subscription id of a subscription invoice (API basil: invoice.parent.subscription_details). */
+    static invoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
+        const subscription = invoice.parent?.subscription_details?.subscription;
+        if (!subscription) {
+            return null;
+        }
+        return typeof subscription === 'string' ? subscription : subscription.id;
+    }
+
+    /** Cancels a subscription that was never paid; Stripe voids its open first invoice. */
+    async cancelIncompleteSubscription(subscriptionId: string): Promise<void> {
+        try {
+            const subscription = await this.stripe.subscriptions.retrieve(subscriptionId);
+            if (['incomplete', 'past_due', 'unpaid'].includes(subscription.status)) {
+                await this.stripe.subscriptions.cancel(subscriptionId);
+            }
+        } catch (error) {
+            throw new Error(`Failed to cancel subscription: ${error.message}`);
+        }
+    }
+
+    /**
+     * Confirms a PaymentIntent with a ConfirmationToken from the Payment Element.
+     * Stripe errors (e.g. card declines) are rethrown unchanged so callers can read `type`.
+     */
+    async confirmPaymentIntent(paymentIntentId: string, confirmationTokenId: string, returnUrl: string): Promise<Stripe.PaymentIntent> {
+        return this.stripe.paymentIntents.confirm(paymentIntentId, {
+            confirmation_token: confirmationTokenId,
+            return_url: returnUrl,
+        });
+    }
+
+    async cancelPaymentIntent(paymentIntentId: string): Promise<void> {
+        try {
+            await this.stripe.paymentIntents.cancel(paymentIntentId);
+        } catch (error) {
+            throw new Error(`Failed to cancel payment intent: ${error.message}`);
+        }
+    }
+
+    /** Voids the invoice if it is still open; does nothing otherwise. */
+    async voidUnpaidInvoice(invoiceId: string): Promise<void> {
+        try {
+            const invoice = await this.stripe.invoices.retrieve(invoiceId);
+            if (invoice.status === 'open') {
+                await this.stripe.invoices.voidInvoice(invoiceId);
+            }
+        } catch (error) {
+            throw new Error(`Failed to void invoice: ${error.message}`);
+        }
+    }
+
+    async retrieveConfirmationToken(confirmationTokenId: string): Promise<Stripe.ConfirmationToken> {
+        try {
+            return await this.stripe.confirmationTokens.retrieve(confirmationTokenId);
+        } catch (error) {
+            throw new Error(`Failed to retrieve confirmation token: ${error.message}`);
+        }
+    }
+
+    async retrievePaymentIntent(paymentId: string): Promise<Stripe.PaymentIntent> {
+        try {
+            return await this.stripe.paymentIntents.retrieve(paymentId);
+        } catch (error) {
+            throw new Error(`Failed to retrieve payment intent: ${error.message}`);
+        }
+    }
+
+    private static invoiceMetadata(recordId: string, yeeldTransactionId: string | null): Record<string, string> {
+        return {
+            recordId,
+            source: INVOICE_SOURCE_TAG,
+            ...(yeeldTransactionId ? { yeeldTransactionId } : {}),
+        };
+    }
+
+    private static surchargeDescription(surchargeRate: number | null): string {
+        return surchargeRate !== null ? `Credit card surcharge (${surchargeRate}%)` : 'Credit card surcharge';
     }
 
     async createScheduledSubscription(record: Record<string, any>) {

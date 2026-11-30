@@ -9,6 +9,8 @@ import { CheckoutRepository } from './checkout.repository';
 import { PrismaService } from 'src/common/prisma.service';
 import { StripeService } from 'src/services/stripe.service';
 import { SlackService } from 'src/common/slack.service';
+import { YeeldService } from 'src/services/yeeld.service';
+import { SurchargeService } from './surcharge.service';
 
 @Module({
 	imports: [
@@ -22,7 +24,9 @@ import { SlackService } from 'src/common/slack.service';
 		PrismaService,
 		StripeService,
 		ZohoService,
-		SlackService
+		SlackService,
+		YeeldService,
+		SurchargeService,
 	],
 	exports: [CheckoutService],
 })

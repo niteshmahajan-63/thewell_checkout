@@ -8,6 +8,8 @@ import { PrismaService } from '../common/prisma.service';
 import { StripeService } from 'src/services/stripe.service';
 import { PaymentGateway } from './payment.gateway';
 import { ZohoService } from 'src/services/zoho.service';
+import { YeeldService } from '../services/yeeld.service';
+import { SlackService } from '../common/slack.service';
 
 @Module({
     imports: [
@@ -21,7 +23,9 @@ import { ZohoService } from 'src/services/zoho.service';
         PrismaService,
         StripeService,
         PaymentGateway,
-        ZohoService
+        ZohoService,
+        YeeldService,
+        SlackService,
     ],
     exports: [WebhookService],
 })

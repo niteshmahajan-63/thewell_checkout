@@ -4,7 +4,6 @@ import { useCheckout } from '../hooks/useCheckout'
 
 interface CheckoutContextType {
   recordId: string
-  clientSecret: string | null
   invoiceType: string | null
   deactivatedLink: string | null
   amount: string | null
@@ -17,7 +16,6 @@ interface CheckoutContextType {
   setnextAction: (nextAction: boolean) => void
   isLoading: boolean
   loadCheckoutData: () => Promise<void>
-  invoiceBtn: boolean
 }
 
 interface CheckoutProviderProps {

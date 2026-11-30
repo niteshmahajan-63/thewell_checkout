@@ -1,9 +1,58 @@
+import { isAxiosError } from "axios";
 import type {
     CheckoutRecordResponse,
     DownloadInvoiceResponse,
     PaymentStatusResponse,
+    PayRequest,
+    PayResult,
+    PrepareInvoiceRequest,
+    PreparedInvoice,
 } from "../types/checkout.types";
 import api from "./api";
+
+interface ApiEnvelope<T> {
+    success: boolean;
+    message: string;
+    statusCode?: number;
+    data: T;
+}
+
+/** API error that keeps the HTTP status, e.g. 409 (total changed) or 503 (surcharge unavailable). */
+export class ApiRequestError extends Error {
+    status?: number;
+
+    constructor(message: string, status?: number) {
+        super(message);
+        this.name = 'ApiRequestError';
+        this.status = status;
+    }
+}
+
+const postForData = async <T>(url: string, body: unknown, fallbackMessage: string, timeout: number): Promise<T> => {
+    try {
+        const response = await api.post<ApiEnvelope<T>>(url, body, { timeout });
+        if (!response.data.success) {
+            throw new ApiRequestError(response.data.message || fallbackMessage, response.data.statusCode);
+        }
+        return response.data.data;
+    } catch (error: unknown) {
+        if (error instanceof ApiRequestError) {
+            throw error;
+        }
+        if (isAxiosError<{ message?: string | string[] }>(error)) {
+            const apiMessage = error.response?.data?.message;
+            const message = Array.isArray(apiMessage) ? apiMessage.join(', ') : apiMessage;
+            throw new ApiRequestError(message || fallbackMessage, error.response?.status);
+        }
+        throw new ApiRequestError(fallbackMessage);
+    }
+};
+
+export const prepareInvoice = (request: PrepareInvoiceRequest): Promise<PreparedInvoice> =>
+    postForData<PreparedInvoice>('/checkout/prepare-invoice', request, 'Could not prepare your invoice. Please try again.', 30000);
+
+export const pay = (request: PayRequest): Promise<PayResult> =>
+    postForData<PayResult>('/checkout/pay', request, 'Payment could not be completed. Please try again.', 60000);
 
 export const getCheckoutByRecordId = async (recordId: string): Promise<CheckoutRecordResponse> => {
     try {

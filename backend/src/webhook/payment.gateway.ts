@@ -1,13 +1,12 @@
 import { Logger } from '@nestjs/common';
 import { WebSocketGateway, WebSocketServer } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
+import { corsOriginChecker } from '../common/cors';
 
 @WebSocketGateway({
 	cors: {
-		origin: [
-			"http://localhost:8080",
-			"https://checkout.thewell.solutions"
-		],
+		// Function (not array) so CORS_ORIGINS is read after .env is loaded
+		origin: corsOriginChecker,
 		credentials: true,
 	},
 	namespace: 'payments'

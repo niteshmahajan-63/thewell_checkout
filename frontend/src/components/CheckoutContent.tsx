@@ -6,7 +6,7 @@ import Expired from './Expired';
 import NextAction from './NextAction';
 
 const CheckoutContent: React.FC = () => {
-    const { deactivatedLink, clientSecret, isLoading, nextAction } = useCheckoutContext();
+    const { deactivatedLink, isLoading, nextAction } = useCheckoutContext();
 
     if (isLoading) {
         return (
@@ -25,10 +25,6 @@ const CheckoutContent: React.FC = () => {
 
     if (deactivatedLink === 'true') {
         return <Expired />;
-    }
-
-    if (!clientSecret) {
-        return null;
     }
 
     return (

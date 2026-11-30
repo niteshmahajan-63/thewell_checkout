@@ -33,6 +33,22 @@ export class CheckoutRepository {
         });
     }
 
+    /** The checkout row with its invoice items (needed to work out what is charged). */
+    async getCheckoutWithItems(zohoRecordId: string): Promise<any> {
+        return this.prisma.checkoutClient.findUnique({
+            where: { zohoRecordId },
+            include: { invoiceItems: true },
+        });
+    }
+
+    /** Updates payment fields on an existing row (prepare-invoice / pay). */
+    async updateCheckout(zohoRecordId: string, data: any): Promise<any> {
+        return this.prisma.checkoutClient.update({
+            where: { zohoRecordId },
+            data,
+        });
+    }
+
     async getStripePaymentRecord(recordId: string): Promise<any> {
         return this.prisma.checkoutClient.findFirst({
             where: { zohoRecordId: recordId },

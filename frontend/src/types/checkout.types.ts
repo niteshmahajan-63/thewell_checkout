@@ -5,8 +5,6 @@ export interface CheckoutRecordResponse {
     statusCode: number;
     data: {
         record: CheckoutRecord;
-        client_secret: string;
-        invoice: boolean;
     };
 }
 
@@ -69,4 +67,39 @@ export interface PaymentStatusResponse {
     data: {
         status: string;
     };
+}
+
+export interface SurchargeQuote {
+    baseAmount: number;
+    surcharge: number;
+    total: number;
+    surchargeRate: number | null;
+    yeeldTransactionId: string | null;
+}
+
+export type PaymentMethodChoice = 'card' | 'us_bank_account' | 'customer_balance';
+
+export interface PrepareInvoiceRequest {
+    recordId: string;
+    method: PaymentMethodChoice;
+    confirmationTokenId?: string;
+    yeeldTransactionId?: string;
+}
+
+export interface PreparedInvoice {
+    quote: SurchargeQuote;
+    invoiceId: string;
+}
+
+export interface PayRequest {
+    recordId: string;
+    confirmationTokenId: string;
+    yeeldTransactionId?: string;
+    expectedSurcharge: number;
+    returnUrl: string;
+}
+
+export interface PayResult {
+    clientSecret: string;
+    status: string;
 }

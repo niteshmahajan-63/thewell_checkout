@@ -5,6 +5,8 @@ import { WebhookRepository } from './webhook.repository';
 import Stripe from 'stripe';
 import { StripeService } from '../services/stripe.service';
 import { ZohoService } from 'src/services/zoho.service';
+import { YeeldService } from '../services/yeeld.service';
+import { SlackService } from '../common/slack.service';
 
 @Injectable()
 export class WebhookService {
@@ -18,6 +20,8 @@ export class WebhookService {
         private stripeService: StripeService,
         private paymentGateway: PaymentGateway,
         private readonly zohoService: ZohoService,
+        private readonly yeeldService: YeeldService,
+        private readonly slackService: SlackService,
     ) {
         // Initialize Stripe webhook secret
         this.stripeWebhookSecret = this.configService.get<string>('STRIPE_WEBHOOK_SIGNING_KEY');
@@ -96,9 +100,7 @@ export class WebhookService {
                             await this.stripeService.createScheduledSubscription(recordExist);
                             await this.webhookRepository.markSubscriptionCreated(paymentIntent.client_secret);
                         } else {
-                            if ('invoice' in paymentIntent && paymentIntent.invoice) {
-                                invoice = await this.stripeService.getInvoice((paymentIntent as any).invoice);
-                            }
+                            invoice = await this.getRecordInvoice(recordExist);
                         }
 
                         if (typeof paymentIntent.payment_method === 'string') {
@@ -132,8 +134,14 @@ export class WebhookService {
                             Payment_Source: formattedPaymentSource,
                             Payment_Date: new Date(paymentIntent.created * 1000),
                             Stripe_Payment_ID: paymentIntent.id,
-                            Payment_Status: paymentIntent.status
+                            Payment_Status: paymentIntent.status,
+                            // Credit card surcharge on this payment; 0 for debit, ACH and bank transfer.
+                            Surcharge_Amount: Number(recordExist.surchargeAmount ?? 0),
+                            Surcharge_Percentage: Number(recordExist.surchargePercentage ?? 0),
                         };
+                        // Before the Zoho update: Yeeld requires the capture, and a Zoho failure must not skip it.
+                        await this.captureYeeldSurcharge(recordExist.yeeldTransactionId, paymentIntent.amount_received);
+
                         await this.zohoService.updateRecord(recordExist.zohoRecordId, payload);
 
                         return {
@@ -148,9 +156,7 @@ export class WebhookService {
                     recordExist = await this.webhookRepository.findStripePayment(paymentIntent.client_secret);
                     if (recordExist && recordExist.paymentStatus !== 'requires_action') {
                         invoice = '';
-                        if ('invoice' in paymentIntent && paymentIntent.invoice) {
-                            invoice = await this.stripeService.getInvoice((paymentIntent as any).invoice);
-                        }
+                        invoice = await this.getRecordInvoice(recordExist);
 
                         if (typeof paymentIntent.payment_method === 'string') {
                             formattedPaymentSource = await this.stripeService.getPaymentMethod(paymentIntent.payment_method);
@@ -203,9 +209,7 @@ export class WebhookService {
                         formattedPaymentSource = this.formatPaymentSource(actualPaymentMethod);
 
                         invoice = '';
-                        if ('invoice' in paymentIntent && paymentIntent.invoice) {
-                            invoice = await this.stripeService.getInvoice((paymentIntent as any).invoice);
-                        }
+                        invoice = await this.getRecordInvoice(recordExist);
 
                         const stripePayment = await this.webhookRepository.findStripePayment(paymentIntent.client_secret);
                         if (stripePayment && stripePayment.zohoRecordId) {
@@ -245,9 +249,7 @@ export class WebhookService {
                     recordExist = await this.webhookRepository.findStripePayment(paymentIntent.client_secret);
                     if (recordExist && recordExist.paymentStatus === '') {
                         invoice = '';
-                        if ('invoice' in paymentIntent && paymentIntent.invoice) {
-                            invoice = await this.stripeService.getInvoice((paymentIntent as any).invoice);
-                        }
+                        invoice = await this.getRecordInvoice(recordExist);
 
                         if (typeof paymentIntent.payment_method === 'string') {
                             formattedPaymentSource = await this.stripeService.getPaymentMethod(paymentIntent.payment_method);
@@ -290,6 +292,31 @@ export class WebhookService {
                 message: `Failed to process Stripe payment intent: ${error.message}`,
                 success: false
             };
+        }
+    }
+
+    /**
+     * The invoice for a payment row. Our PaymentIntents are attached to the invoice rather than
+     * created by it, and on API basil a PaymentIntent has no `invoice` field; the id is stored on the row.
+     */
+    private async getRecordInvoice(record: { stripeInvoiceID?: string | null }): Promise<Stripe.Invoice | null> {
+        return record?.stripeInvoiceID ? this.stripeService.getInvoice(record.stripeInvoiceID) : null;
+    }
+
+    /**
+     * Tells Yeeld the surcharged payment was captured. A failure is reported to Slack but never
+     * fails the webhook, since the customer's payment itself has succeeded.
+     */
+    private async captureYeeldSurcharge(yeeldTransactionId: string | null, amountReceived: number): Promise<void> {
+        if (!yeeldTransactionId) {
+            return;
+        }
+        try {
+            await this.yeeldService.capture(yeeldTransactionId, amountReceived);
+            this.logger.log(`Yeeld surcharge captured for ${yeeldTransactionId}`);
+        } catch (error) {
+            this.logger.error(`Yeeld capture failed for ${yeeldTransactionId}: ${error.message}`);
+            await this.slackService.sendMessage(`Yeeld surcharge capture failed for transaction ${yeeldTransactionId} (amount ${amountReceived}): ${error.message}`);
         }
     }
 
