@@ -9,6 +9,7 @@ interface CheckoutContextType {
   amount: string | null
   company: string | null
   email: string | null
+  zipCode: string | null
   error: string | null
   completed: boolean | null
   setCompleted: (completed: boolean | null) => void

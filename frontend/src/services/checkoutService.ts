@@ -66,6 +66,12 @@ export const getCheckoutByRecordId = async (recordId: string): Promise<CheckoutR
 
         return response.data;
     } catch (error: any) {
+        if (error.response?.status === 404) {
+            const notFoundError = new Error("Record not found") as Error & { notFound?: boolean };
+            notFoundError.notFound = true;
+            throw notFoundError;
+        }
+
         if (error.response?.data) {
             const apiError = error.response.data;
             if (!apiError.success) {

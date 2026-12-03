@@ -22,6 +22,8 @@ export interface CheckoutRecord {
     Invoice_Type: string;
     Company_Name: string;
     Customer_Email: string;
+    /** Zoho Zip_Code, normalized by the backend (leading zeros restored). */
+    zipCode: string | null;
     dbId: string;
     Invoiced_Items: InvoicedItems[];
     Deactivated_Link: string;

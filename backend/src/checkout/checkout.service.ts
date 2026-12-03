@@ -100,7 +100,8 @@ export class CheckoutService {
             await this.checkoutRepository.updateCheckout(recordId, { zipCode: CheckoutService.normalizeZipCode(zohoRecord.Zip_Code) });
         }
 
-        return { record: zohoRecord };
+        // zipCode (normalized) is sent to Stripe by the frontend as the card billing ZIP instead of asking for it.
+        return { record: { ...zohoRecord, zipCode: CheckoutService.normalizeZipCode(zohoRecord.Zip_Code) } };
     }
 
     /**
