@@ -12,6 +12,8 @@ export interface SurchargeQuote {
 	total: number;
 	surchargeRate: number | null;
 	yeeldTransactionId: string | null;
+	/** Stripe payment method type of the ConfirmationToken (`card`, `us_bank_account`, ...); null for baseQuote. */
+	paymentMethodType: string | null;
 }
 
 /**
@@ -107,7 +109,7 @@ export class SurchargeService {
 		const preview = token.payment_method_preview;
 
 		if (!this.isCreditCard(preview)) {
-			return SurchargeService.baseQuote(plan);
+			return { ...SurchargeService.baseQuote(plan), paymentMethodType: preview?.type ?? null };
 		}
 
 		const location = this.customerLocation(record, preview);
@@ -135,12 +137,13 @@ export class SurchargeService {
 			total: baseAmount + result.surcharge,
 			surchargeRate: result.rate,
 			yeeldTransactionId: result.transactionId,
+			paymentMethodType: preview.type,
 		};
 	}
 
 	/** Quote for methods that are never surcharged (ACH, bank transfer, debit): the base amount only. */
 	static baseQuote(plan: PaymentPlan): SurchargeQuote {
-		return { baseAmount: plan.baseAmount, surcharge: 0, total: plan.baseAmount, surchargeRate: null, yeeldTransactionId: null };
+		return { baseAmount: plan.baseAmount, surcharge: 0, total: plan.baseAmount, surchargeRate: null, yeeldTransactionId: null, paymentMethodType: null };
 	}
 
 	/**

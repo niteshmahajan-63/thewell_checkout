@@ -16,6 +16,8 @@ model CheckoutClient {
   amount                    String                 @map("amount")
   subscriptionScheduledDays String?                @map("subscription_scheduled_days")
   stripeInvoiceID           String?                @map("stripe_invoice_id")
+  cardInvoiceId             String?                @map("card_invoice_id")
+  bankInvoiceId             String?                @map("bank_invoice_id")
   invoiceName               String?                @map("invoice_name")
   paymentSource             String?                @map("payment_source")
   paymentDate               DateTime?              @map("payment_date")

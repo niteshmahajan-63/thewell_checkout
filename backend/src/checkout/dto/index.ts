@@ -95,3 +95,13 @@ export class PayDto {
 	@IsUrl({ require_tld: false })
 	returnUrl: string;
 }
+
+export class DownloadDueInvoiceDto {
+	@IsString()
+	@IsNotEmpty()
+	recordId: string;
+
+	@IsOptional()
+	@IsIn(PAYMENT_METHOD_CHOICES)
+	method?: PaymentMethodChoice;
+}

@@ -142,6 +142,11 @@ export class WebhookService {
                         // Before the Zoho update: Yeeld requires the capture, and a Zoho failure must not skip it.
                         await this.captureYeeldSurcharge(recordExist.yeeldTransactionId, paymentIntent.amount_received);
 
+                        // Only the paid invoice is left; the one kept for the other method is discarded.
+                        if (invoice) {
+                            await this.stripeService.voidUnusedInvoices(recordExist, invoice.id);
+                        }
+
                         await this.zohoService.updateRecord(recordExist.zohoRecordId, payload);
 
                         return {

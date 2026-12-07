@@ -293,6 +293,36 @@ export class StripeService {
         }
     }
 
+    /**
+     * Discards an unpaid invoice: cancels the unpaid subscription of a subscription invoice (Stripe voids its
+     * first invoice), then voids the invoice if it is still open.
+     */
+    async discardUnpaidInvoice(invoice: Stripe.Invoice): Promise<void> {
+        const subscriptionId = StripeService.invoiceSubscriptionId(invoice);
+        if (subscriptionId) {
+            await this.cancelIncompleteSubscription(subscriptionId);
+        }
+        await this.voidUnpaidInvoice(invoice.id);
+    }
+
+    /**
+     * Discards the per-method invoices (card, bank) that were not paid, once a payment goes through,
+     * so only the paid invoice is left. Never throws: the payment itself is not affected.
+     */
+    async voidUnusedInvoices(record: { cardInvoiceId?: string | null; bankInvoiceId?: string | null } | null, paidInvoiceId: string): Promise<void> {
+        const unused = [...new Set([record?.cardInvoiceId, record?.bankInvoiceId])].filter((id) => id && id !== paidInvoiceId);
+        for (const id of unused) {
+            try {
+                const invoice = await this.getInvoice(id);
+                if (invoice.status === 'open') {
+                    await this.discardUnpaidInvoice(invoice);
+                }
+            } catch (error) {
+                this.logger.error(`Could not discard unused invoice ${id}: ${error.message}`);
+            }
+        }
+    }
+
     async retrieveConfirmationToken(confirmationTokenId: string): Promise<Stripe.ConfirmationToken> {
         try {
             return await this.stripe.confirmationTokens.retrieve(confirmationTokenId);

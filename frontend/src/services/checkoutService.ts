@@ -7,6 +7,8 @@ import type {
     PayResult,
     PrepareInvoiceRequest,
     PreparedInvoice,
+    DueInvoices,
+    PaymentMethodChoice,
 } from "../types/checkout.types";
 import api from "./api";
 
@@ -124,9 +126,19 @@ export const downloadReceipt = async (recordId: string): Promise<DownloadInvoice
     }
 };
 
-export const downloadInvoice = async (recordId: string): Promise<DownloadInvoiceResponse> => {
+/** Which methods already have a due invoice kept for them (card, or ACH/bank transfer). */
+export const getDueInvoices = async (recordId: string): Promise<DueInvoices> => {
+    const response = await api.get<ApiEnvelope<DueInvoices>>(`/checkout/due-invoices?recordId=${encodeURIComponent(recordId)}`);
+    if (!response.data.success) {
+        throw new ApiRequestError(response.data.message || 'Could not load your invoice.', response.data.statusCode);
+    }
+    return response.data.data;
+};
+
+/** The due invoice kept for `method` (card, or ACH/bank transfer). */
+export const downloadInvoice = async (recordId: string, method: PaymentMethodChoice): Promise<DownloadInvoiceResponse> => {
     try {
-        const url = `/checkout/download-due-invoice?recordId=${recordId}`
+        const url = `/checkout/download-due-invoice?recordId=${encodeURIComponent(recordId)}&method=${method}`
         const response = await api.get<DownloadInvoiceResponse>(url);
 
         if (!response.data.success) {

@@ -3,7 +3,7 @@ import Stripe from 'stripe';
 import { ZohoService } from '../services/zoho.service';
 import { CheckoutRepository } from './checkout.repository';
 import { StripeService, INVOICE_SOURCE_TAG } from 'src/services/stripe.service';
-import { SendSlackMessageDto, PayDto, PrepareInvoiceDto } from './dto';
+import { SendSlackMessageDto, PayDto, PrepareInvoiceDto, PaymentMethodChoice } from './dto';
 import { ErrorInfo, SlackService } from 'src/common/slack.service';
 import { SurchargeService, SurchargeQuote, PaymentPlan } from './surcharge.service';
 
@@ -11,6 +11,9 @@ export interface PreparedInvoice {
     quote: SurchargeQuote;
     invoiceId: string;
 }
+
+/** Which per-method invoice a payment uses: card, or bank (ACH and bank transfer share one). */
+type InvoiceSlot = 'card' | 'bank';
 
 @Injectable()
 export class CheckoutService {
@@ -131,7 +134,7 @@ export class CheckoutService {
             ? await this.surchargeService.quote(record, plan, confirmationTokenId, dto.yeeldTransactionId)
             : SurchargeService.baseQuote(plan);
 
-        const { invoice } = await this.ensureInvoice(record, plan, quote);
+        const { invoice } = await this.ensureInvoice(record, plan, quote, method === 'card' ? 'card' : 'bank');
         return { quote, invoiceId: invoice.id };
     }
 
@@ -156,7 +159,8 @@ export class CheckoutService {
             throw new ConflictException('The payment amount changed. Please review the total and try again.');
         }
 
-        const { invoice, paymentIntent: reusable } = await this.ensureInvoice(record, plan, quote);
+        const slot: InvoiceSlot = quote.paymentMethodType === 'card' ? 'card' : 'bank';
+        const { invoice, paymentIntent: reusable } = await this.ensureInvoice(record, plan, quote, slot);
         let paymentIntent = reusable;
         if (!paymentIntent) {
             paymentIntent = plan.kind === 'subscription'
@@ -179,6 +183,10 @@ export class CheckoutService {
         try {
             const confirmed = await this.stripeService.confirmPaymentIntent(paymentIntent.id, confirmationTokenId, returnUrl);
             this.logger.log(`Payment ${confirmed.id} for record ${recordId}: ${confirmed.status}`);
+            if (['succeeded', 'processing'].includes(confirmed.status)) {
+                // The invoice kept for the other method is no longer needed once this one is being paid.
+                await this.stripeService.voidUnusedInvoices(await this.checkoutRepository.getCheckoutByZohoRecordId(recordId), invoice.id);
+            }
             return { clientSecret: confirmed.client_secret, status: confirmed.status };
         } catch (error) {
             if (error?.type === 'StripeCardError') {
@@ -248,102 +256,115 @@ export class CheckoutService {
     }
 
     /**
-     * Makes sure the record has exactly one open invoice for quote.total.
-     * A tagged open invoice of the same kind with the same total is kept (same invoice number); anything
-     * else is discarded (our PaymentIntent cancelled and the invoice voided, or the unpaid subscription
-     * cancelled) and a new tagged invoice or subscription is created.
-     * Returns the invoice and its PaymentIntent when that PaymentIntent can still be confirmed.
+     * Makes sure the record has an open invoice for quote.total and makes it the active one (`stripeInvoiceID`,
+     * the invoice pay and the webhook use).
+     * Each method keeps its own invoice: `cardInvoiceId` for card, `bankInvoiceId` for ACH and bank transfer.
+     * Switching method does not discard the other method's invoice, so going back to card offers the same card
+     * invoice again (same number), also after a reload. A tagged open invoice of the same kind with the same
+     * total is reused, so a debit card and ACH share one. This method's previous invoice is discarded only when
+     * its total changed (e.g. credit card -> debit card); the other method's invoice is discarded once a payment
+     * goes through (StripeService.voidUnusedInvoices). Discarding cancels our PaymentIntent and voids the
+     * invoice, or cancels the unpaid subscription (which voids its first invoice).
+     * Returns the invoice and our PaymentIntent on it (one-time invoices) when it can still be confirmed.
      */
     private async ensureInvoice(
         record: any,
         plan: PaymentPlan,
         quote: SurchargeQuote,
+        slot: InvoiceSlot,
     ): Promise<{ invoice: Stripe.Invoice; paymentIntent: Stripe.PaymentIntent | null }> {
         const recordId = record.zohoRecordId;
         const surchargeAmount = quote.surcharge / 100;
+        const slotField = slot === 'card' ? 'cardInvoiceId' : 'bankInvoiceId';
+        const otherField = slot === 'card' ? 'bankInvoiceId' : 'cardInvoiceId';
 
-        if (record.stripeInvoiceID) {
-            const invoice = await this.stripeService.getInvoice(record.stripeInvoiceID);
-            if (invoice.status === 'paid') {
+        // In order of preference: this method's invoice, the other method's (same total, e.g. debit card and ACH),
+        // then the active invoice of a row from before per-method invoices.
+        const candidateIds: string[] = [...new Set<string>([record[slotField], record[otherField], record.stripeInvoiceID].filter(Boolean))];
+        const openInvoices: Stripe.Invoice[] = [];
+        let invoice: Stripe.Invoice | null = null;
+        for (const id of candidateIds) {
+            const candidate = await this.stripeService.getInvoice(id);
+            if (candidate.status === 'paid') {
                 throw new BadRequestException(CheckoutService.ALREADY_PAID_MESSAGE);
             }
-
-            const paymentIntent = record.stripePaymentId
-                ? await this.stripeService.retrievePaymentIntent(record.stripePaymentId)
-                : await this.stripeService.getInvoicePaymentIntent(invoice.id);
-            if (CheckoutService.isPaymentStarted(paymentIntent)) {
-                throw new BadRequestException(CheckoutService.ALREADY_PAID_MESSAGE);
+            if (candidate.status !== 'open') {
+                continue;
             }
-
-            const subscriptionId = StripeService.invoiceSubscriptionId(invoice);
-            // Our attached PaymentIntent (one-time invoices) or Stripe's on a subscription's first invoice.
-            // An invoice-owned PaymentIntent of the old one-time flow is neither: voiding the invoice cancels it.
-            const usable = paymentIntent?.metadata?.invoiceId === invoice.id || subscriptionId !== null;
-            const reusable = usable && CheckoutService.REUSABLE_PAYMENT_INTENT_STATUSES.includes(paymentIntent?.status);
-
-            if (invoice.status === 'open') {
-                const tagged = invoice.metadata?.source === INVOICE_SOURCE_TAG;
-                const sameKind = (subscriptionId !== null) === (plan.kind === 'subscription');
-                if (tagged && sameKind && invoice.amount_due === quote.total) {
-                    await this.checkoutRepository.updateCheckout(recordId, {
-                        yeeldTransactionId: quote.yeeldTransactionId,
-                        surchargeAmount,
-                        surchargePercentage: quote.surchargeRate,
-                    });
-                    return { invoice, paymentIntent: reusable ? paymentIntent : null };
-                }
-
-                if (subscriptionId) {
-                    // Cancelling the unpaid subscription voids its first invoice.
-                    await this.stripeService.cancelIncompleteSubscription(subscriptionId);
-                } else if (reusable) {
-                    await this.stripeService.cancelPaymentIntent(paymentIntent.id);
-                }
-                await this.stripeService.voidUnpaidInvoice(invoice.id);
-                this.logger.log(`Voided invoice ${invoice.id} for record ${recordId}: total changed or not from this flow`);
+            openInvoices.push(candidate);
+            const sameKind = (StripeService.invoiceSubscriptionId(candidate) !== null) === (plan.kind === 'subscription');
+            if (!invoice && candidate.metadata?.source === INVOICE_SOURCE_TAG && sameKind && candidate.amount_due === quote.total) {
+                invoice = candidate;
             }
         }
 
-        const customerId = record.stripeCustomerId;
-        let invoice: Stripe.Invoice;
-        let stripeSubscriptionId: string | null = null;
-        if (plan.kind === 'subscription') {
-            const created = await this.stripeService.createSurchargedSubscription({
-                recordId,
-                customerId,
-                items: plan.subscriptionItems,
-                surcharge: quote.surcharge,
-                surchargeRate: quote.surchargeRate,
-                yeeldTransactionId: quote.yeeldTransactionId,
-            });
-            invoice = created.invoice;
-            stripeSubscriptionId = created.subscription.id;
-        } else {
-            invoice = await this.stripeService.createSurchargedInvoice({
-                recordId,
-                customerId,
-                lines: plan.lines,
-                surcharge: quote.surcharge,
-                surchargeRate: quote.surchargeRate,
-                yeeldTransactionId: quote.yeeldTransactionId,
-                withBankTransfer: plan.withBankTransfer,
-            });
+        const paymentIntent = record.stripePaymentId
+            ? await this.stripeService.retrievePaymentIntent(record.stripePaymentId)
+            : record.stripeInvoiceID ? await this.stripeService.getInvoicePaymentIntent(record.stripeInvoiceID) : null;
+        if (CheckoutService.isPaymentStarted(paymentIntent)) {
+            throw new BadRequestException(CheckoutService.ALREADY_PAID_MESSAGE);
+        }
+
+        // Only our attached PaymentIntents (one-time invoices) can be reused or cancelled. A subscription invoice's
+        // PaymentIntent is Stripe's: pay reads it from the invoice again, and cancelling the subscription cancels it.
+        // An invoice-owned PaymentIntent of the old one-time flow is neither: voiding the invoice cancels it.
+        const ourPaymentIntent = paymentIntent?.metadata?.invoiceId
+            && CheckoutService.REUSABLE_PAYMENT_INTENT_STATUSES.includes(paymentIntent.status)
+            ? paymentIntent
+            : null;
+        const reusable = invoice && ourPaymentIntent?.metadata.invoiceId === invoice.id ? ourPaymentIntent : null;
+        if (ourPaymentIntent && !reusable) {
+            // A new PaymentIntent is attached to the active invoice at pay time; the unused one is cancelled
+            // even when its invoice is kept for the other method.
+            await this.stripeService.cancelPaymentIntent(ourPaymentIntent.id);
+        }
+
+        // Kept: the invoice used now and the other method's invoice. Anything else open is replaced.
+        const keep = new Set([invoice?.id, record[otherField]].filter(Boolean));
+        for (const stale of openInvoices.filter((open) => !keep.has(open.id))) {
+            await this.stripeService.discardUnpaidInvoice(stale);
+            this.logger.log(`Discarded invoice ${stale.id} for record ${recordId}: total changed or not from this flow`);
+        }
+
+        let subscriptionId = invoice ? StripeService.invoiceSubscriptionId(invoice) : null;
+        if (!invoice) {
+            const customerId = record.stripeCustomerId;
+            if (plan.kind === 'subscription') {
+                const created = await this.stripeService.createSurchargedSubscription({
+                    recordId,
+                    customerId,
+                    items: plan.subscriptionItems,
+                    surcharge: quote.surcharge,
+                    surchargeRate: quote.surchargeRate,
+                    yeeldTransactionId: quote.yeeldTransactionId,
+                });
+                invoice = created.invoice;
+                subscriptionId = created.subscription.id;
+            } else {
+                invoice = await this.stripeService.createSurchargedInvoice({
+                    recordId,
+                    customerId,
+                    lines: plan.lines,
+                    surcharge: quote.surcharge,
+                    surchargeRate: quote.surchargeRate,
+                    yeeldTransactionId: quote.yeeldTransactionId,
+                    withBankTransfer: plan.withBankTransfer,
+                });
+            }
+            this.logger.log(`Created due invoice ${invoice.id} for record ${recordId} (${plan.kind}, total ${quote.total})`);
         }
 
         await this.checkoutRepository.updateCheckout(recordId, {
             stripeInvoiceID: invoice.id,
-            stripeSubscriptionId,
-            clientSecret: null,
-            stripePaymentId: null,
-            paymentStatus: null,
+            [slotField]: invoice.id,
+            stripeSubscriptionId: subscriptionId,
             yeeldTransactionId: quote.yeeldTransactionId,
             surchargeAmount,
             surchargePercentage: quote.surchargeRate,
             hostedInvoiceUrl: invoice.hosted_invoice_url ?? null,
-            errorMessage: null,
+            ...(reusable ? {} : { clientSecret: null, stripePaymentId: null, paymentStatus: null, errorMessage: null }),
         });
-        this.logger.log(`Created due invoice ${invoice.id} for record ${recordId} (${plan.kind}, total ${quote.total})`);
-        return { invoice, paymentIntent: null };
+        return { invoice, paymentIntent: reusable };
     }
 
     private static readonly ALREADY_PAID_MESSAGE = 'A payment for this checkout is already in progress or completed.';
@@ -365,18 +386,23 @@ export class CheckoutService {
         }
     }
 
-    async downloadDueInvoice(recordId: string): Promise<string> {
-        this.logger.log(`Downloading due invoice for record: ${recordId}`);
+    /**
+     * PDF link of the due invoice: the one kept for `method` (card, or ACH/bank transfer), or the active
+     * invoice when no method is given.
+     */
+    async downloadDueInvoice(recordId: string, method?: PaymentMethodChoice): Promise<string> {
+        this.logger.log(`Downloading due invoice for record: ${recordId}${method ? ` (${method})` : ''}`);
 
         try {
             const stripePaymentRecord = await this.checkoutRepository.getCheckoutByZohoRecordId(recordId);
+            const invoiceId = CheckoutService.dueInvoiceId(stripePaymentRecord, method);
 
-            if (!stripePaymentRecord || !stripePaymentRecord.stripeInvoiceID) {
+            if (!invoiceId) {
                 // The due invoice is created once the customer picks a payment method (prepare-invoice).
                 throw new NotFoundException('Choose a payment method to get your invoice.');
             }
 
-            const invoice = await this.stripeService.getInvoice(stripePaymentRecord.stripeInvoiceID);
+            const invoice = await this.stripeService.getInvoice(invoiceId);
             if (!invoice) {
                 throw new Error(`No Stripe payment record found for record ID ${recordId}`);
             }
@@ -390,6 +416,28 @@ export class CheckoutService {
             this.logger.error(`Failed to download due invoice for record ${recordId}: ${error.message}`);
             throw error;
         }
+    }
+
+    /**
+     * Which methods already have a due invoice to download (open, not voided), so the payment page can
+     * offer the kept card invoice again after the customer switched method or reloaded.
+     */
+    async getDueInvoices(recordId: string): Promise<{ card: boolean; bank: boolean }> {
+        const record = await this.checkoutRepository.getCheckoutByZohoRecordId(recordId);
+        const isOpen = async (invoiceId: string | null | undefined) =>
+            invoiceId ? (await this.stripeService.getInvoice(invoiceId)).status === 'open' : false;
+        const [card, bank] = await Promise.all([isOpen(record?.cardInvoiceId), isOpen(record?.bankInvoiceId)]);
+        return { card, bank };
+    }
+
+    private static dueInvoiceId(record: any, method?: PaymentMethodChoice): string | null {
+        if (!record) {
+            return null;
+        }
+        if (!method) {
+            return record.stripeInvoiceID ?? null;
+        }
+        return (method === 'card' ? record.cardInvoiceId : record.bankInvoiceId) ?? null;
     }
 
     async checkPaymentStatus(recordId: string): Promise<{ status: string }> {
