@@ -142,7 +142,7 @@ export class CheckoutService {
      * Pays with a ConfirmationToken from the deferred Payment Element.
      * Recalculates the surcharge (it must match what the customer was shown), makes sure the due
      * invoice matches that total (ensureInvoice), then confirms the invoice's PaymentIntent:
-     * our own attached one for one-time invoices, Stripe's for the subscription's first invoice.
+     * our own one for one-time invoices (attached once it succeeds), Stripe's for the subscription's first invoice.
      */
     async pay(dto: PayDto): Promise<{ clientSecret: string; status: string }> {
         return this.withRecordLock(dto.recordId, () => this.payLocked(dto));
@@ -165,7 +165,7 @@ export class CheckoutService {
         if (!paymentIntent) {
             paymentIntent = plan.kind === 'subscription'
                 ? await this.stripeService.getInvoicePaymentIntent(invoice.id)
-                : await this.stripeService.createAttachedPaymentIntent(invoice, recordId, quote.yeeldTransactionId, plan);
+                : await this.stripeService.createPaymentIntent(invoice, recordId, quote.yeeldTransactionId, quote.surcharge, plan);
         }
         if (!paymentIntent) {
             throw new Error(`Invoice ${invoice.id} for record ${recordId} has no payment to confirm`);
@@ -181,8 +181,15 @@ export class CheckoutService {
         });
 
         try {
-            const confirmed = await this.stripeService.confirmPaymentIntent(paymentIntent.id, confirmationTokenId, returnUrl);
+            // Only our own one-time PaymentIntent carries the surcharge field (see StripeService.createPaymentIntent).
+            const surcharged = plan.kind !== 'subscription' && quote.surcharge > 0;
+            const confirmed = await this.stripeService.confirmPaymentIntent(paymentIntent.id, confirmationTokenId, returnUrl, surcharged);
             this.logger.log(`Payment ${confirmed.id} for record ${recordId}: ${confirmed.status}`);
+            if (confirmed.status === 'succeeded' && plan.kind !== 'subscription') {
+                // Our PaymentIntent is attached only once it has succeeded (Stripe's surcharge field is not available
+                // on invoice payments). The webhook attaches it too, for payments that succeed later (ACH, 3DS).
+                await this.stripeService.attachPaidPaymentIntent(invoice.id, confirmed.id);
+            }
             if (['succeeded', 'processing'].includes(confirmed.status)) {
                 // The invoice kept for the other method is no longer needed once this one is being paid.
                 await this.stripeService.voidUnusedInvoices(await this.checkoutRepository.getCheckoutByZohoRecordId(recordId), invoice.id);
@@ -305,7 +312,7 @@ export class CheckoutService {
             throw new BadRequestException(CheckoutService.ALREADY_PAID_MESSAGE);
         }
 
-        // Only our attached PaymentIntents (one-time invoices) can be reused or cancelled. A subscription invoice's
+        // Only our own PaymentIntents (one-time invoices, metadata.invoiceId) can be reused or cancelled. A subscription invoice's
         // PaymentIntent is Stripe's: pay reads it from the invoice again, and cancelling the subscription cancels it.
         // An invoice-owned PaymentIntent of the old one-time flow is neither: voiding the invoice cancels it.
         const ourPaymentIntent = paymentIntent?.metadata?.invoiceId
@@ -314,7 +321,7 @@ export class CheckoutService {
             : null;
         const reusable = invoice && ourPaymentIntent?.metadata.invoiceId === invoice.id ? ourPaymentIntent : null;
         if (ourPaymentIntent && !reusable) {
-            // A new PaymentIntent is attached to the active invoice at pay time; the unused one is cancelled
+            // A new PaymentIntent is created for the active invoice at pay time; the unused one is cancelled
             // even when its invoice is kept for the other method.
             await this.stripeService.cancelPaymentIntent(ourPaymentIntent.id);
         }
@@ -348,7 +355,6 @@ export class CheckoutService {
                     surcharge: quote.surcharge,
                     surchargeRate: quote.surchargeRate,
                     yeeldTransactionId: quote.yeeldTransactionId,
-                    withBankTransfer: plan.withBankTransfer,
                 });
             }
             this.logger.log(`Created due invoice ${invoice.id} for record ${recordId} (${plan.kind}, total ${quote.total})`);
@@ -376,10 +382,16 @@ export class CheckoutService {
 
         try {
             const stripePaymentRecord = await this.checkoutRepository.getCheckoutByZohoRecordId(recordId);
-            if (!stripePaymentRecord) {
-                throw new Error(`No Stripe payment record found for record ID ${recordId}`);
+            if (!stripePaymentRecord?.stripeInvoiceID) {
+                throw new NotFoundException('No receipt is available yet.');
             }
-            return stripePaymentRecord.hostedInvoiceUrl;
+            // The hosted invoice page also takes payments, so its link is handed out only once the invoice
+            // is paid; customers pay through our own payment page only.
+            const invoice = await this.stripeService.getInvoice(stripePaymentRecord.stripeInvoiceID);
+            if (invoice.status !== 'paid') {
+                throw new NotFoundException('Your receipt will be available once the payment has completed.');
+            }
+            return invoice.hosted_invoice_url;
         } catch (error) {
             this.logger.error(`Failed to download invoice for record ${recordId}: ${error.message}`);
             throw error;

@@ -4,6 +4,16 @@ import Stripe from 'stripe';
 /** metadata.source on invoices created by the surcharge flow; only these are reused as the due invoice. */
 export const INVOICE_SOURCE_TAG = 'checkout-surcharge';
 
+/**
+ * Footer of the invoices this flow creates; Stripe prints it on the invoice PDF and the receipt PDF.
+ * Setting a footer replaces the Dashboard's default footer, so its Terms of Service line is repeated here,
+ * followed by the credit card surcharge disclosure shown on the payment page (StripeCheckout.tsx).
+ */
+export const INVOICE_FOOTER = [
+    'Payment of invoice indicates agreement to our Terms of Service: https://thewell.solutions/terms-of-service/',
+    'Credit cards only: a surcharge of up to 3% may apply and does not exceed our cost of card acceptance. No surcharge for debit cards, ACH or bank transfer.',
+].join('\n\n');
+
 export interface InvoiceLine {
     amount: number;
     description: string;
@@ -65,6 +75,22 @@ export class StripeService {
         return withBankTransfer ? ['card', 'us_bank_account', 'customer_balance'] : ['card', 'us_bank_account'];
     }
 
+    /**
+     * Methods set on a one-time invoice itself. Bank transfer is left out so the invoice PDF and the hosted
+     * invoice page show no bank account details: a bank transfer to those details would pay a total that may
+     * include the credit card surcharge. Bank transfer is still paid through our own PaymentIntent, which is
+     * attached to the invoice only after it succeeds.
+     */
+    private static readonly INVOICE_PAYMENT_METHOD_TYPES: Stripe.InvoiceCreateParams.PaymentSettings.PaymentMethodType[] = ['card', 'us_bank_account'];
+
+    /**
+     * Stripe's card surcharge field (`amount_details.surcharge`) is a public preview that needs this API
+     * version (https://docs.stripe.com/payments/cards/surcharge). It is sent only on the PaymentIntent calls
+     * of a surcharged one-time payment; every other call keeps the SDK's default version. Stripe does not
+     * offer it on invoice-owned PaymentIntents, so subscription payments do not carry it.
+     */
+    static readonly SURCHARGE_API_VERSION = '2026-03-25.preview';
+
     private static readonly CUSTOMER_BALANCE_OPTIONS = {
         bank_transfer: { type: 'us_bank_transfer' as const },
         funding_type: 'bank_transfer' as const,
@@ -73,7 +99,7 @@ export class StripeService {
     /**
      * Creates and finalizes a one-time checkout invoice: the given lines plus, when there is one,
      * a separate credit card surcharge line. It is paid by our own PaymentIntent
-     * (createAttachedPaymentIntent), so Stripe does not auto-advance it. Amounts are in cents.
+     * (createPaymentIntent, then attachPaidPaymentIntent), so Stripe does not auto-advance it. Amounts are in cents.
      */
     async createSurchargedInvoice(params: {
         recordId: string;
@@ -82,19 +108,18 @@ export class StripeService {
         surcharge: number;
         surchargeRate: number | null;
         yeeldTransactionId: string | null;
-        withBankTransfer: boolean;
     }): Promise<Stripe.Invoice> {
-        const { recordId, customerId, lines, surcharge, surchargeRate, yeeldTransactionId, withBankTransfer } = params;
+        const { recordId, customerId, lines, surcharge, surchargeRate, yeeldTransactionId } = params;
         try {
             const invoice = await this.stripe.invoices.create({
                 customer: customerId,
                 collection_method: 'send_invoice',
                 days_until_due: 0,
                 auto_advance: false,
+                footer: INVOICE_FOOTER,
                 metadata: StripeService.invoiceMetadata(recordId, yeeldTransactionId),
                 payment_settings: {
-                    payment_method_types: StripeService.paymentMethodTypes(withBankTransfer),
-                    ...(withBankTransfer ? { payment_method_options: { customer_balance: StripeService.CUSTOMER_BALANCE_OPTIONS } } : {}),
+                    payment_method_types: StripeService.INVOICE_PAYMENT_METHOD_TYPES,
                 },
             });
 
@@ -125,18 +150,21 @@ export class StripeService {
     }
 
     /**
-     * Creates an unconfirmed PaymentIntent for the invoice total and attaches it to the invoice,
-     * so the invoice is marked paid when the PaymentIntent succeeds. `saveForLater` keeps the
-     * payment method for the scheduled subscription that follows a one-time setup fee.
+     * Creates an unconfirmed PaymentIntent of our own for a one-time invoice total. It is not attached to the
+     * invoice yet: Stripe's surcharge field is not available on invoice payments, so the PaymentIntent is
+     * attached only after it succeeds (attachPaidPaymentIntent). A credit card surcharge (cents) is passed as
+     * `amount_details.surcharge`; the amount already includes it. `saveForLater` keeps the payment method for
+     * the scheduled subscription that follows a one-time setup fee.
      */
-    async createAttachedPaymentIntent(
+    async createPaymentIntent(
         invoice: Stripe.Invoice,
         recordId: string,
         yeeldTransactionId: string | null,
+        surcharge: number,
         options: { withBankTransfer: boolean; saveForLater: boolean },
     ): Promise<Stripe.PaymentIntent> {
         try {
-            const paymentIntent = await this.stripe.paymentIntents.create({
+            const params: Stripe.PaymentIntentCreateParams = {
                 amount: invoice.amount_due,
                 currency: 'usd',
                 customer: typeof invoice.customer === 'string' ? invoice.customer : invoice.customer.id,
@@ -148,13 +176,35 @@ export class StripeService {
                     invoiceId: invoice.id,
                     ...(yeeldTransactionId ? { yeeldTransactionId } : {}),
                 },
-            });
-
-            await this.stripe.invoices.attachPayment(invoice.id, { payment_intent: paymentIntent.id });
-
-            return paymentIntent;
+            };
+            if (surcharge > 0) {
+                // Yeeld already caps the surcharge, so Stripe's own maximum check is not applied.
+                (params as any).amount_details = { surcharge: { amount: surcharge, enforce_validation: 'disabled' } };
+                return await this.stripe.paymentIntents.create(params, { apiVersion: StripeService.SURCHARGE_API_VERSION });
+            }
+            return await this.stripe.paymentIntents.create(params);
         } catch (error) {
             throw new Error(`Failed to create payment intent: ${error.message}`);
+        }
+    }
+
+    /**
+     * Attaches our succeeded PaymentIntent to its one-time invoice, which marks the invoice paid. Safe to call
+     * more than once (pay and the webhook both call it): an invoice that is already paid is left alone.
+     */
+    async attachPaidPaymentIntent(invoiceId: string, paymentIntentId: string): Promise<void> {
+        const invoice = await this.stripe.invoices.retrieve(invoiceId);
+        if (invoice.status === 'paid') {
+            return;
+        }
+        try {
+            await this.stripe.invoices.attachPayment(invoiceId, { payment_intent: paymentIntentId });
+        } catch (error) {
+            // Two callers at once: the other one attached it first.
+            const again = await this.stripe.invoices.retrieve(invoiceId);
+            if (again.status !== 'paid') {
+                throw new Error(`Failed to attach payment ${paymentIntentId} to invoice ${invoiceId}: ${error.message}`);
+            }
         }
     }
 
@@ -263,14 +313,15 @@ export class StripeService {
     }
 
     /**
-     * Confirms a PaymentIntent with a ConfirmationToken from the Payment Element.
+     * Confirms a PaymentIntent with a ConfirmationToken from the Payment Element. A surcharged PaymentIntent is
+     * confirmed with the surcharge API version so its `amount_details.surcharge` is kept.
      * Stripe errors (e.g. card declines) are rethrown unchanged so callers can read `type`.
      */
-    async confirmPaymentIntent(paymentIntentId: string, confirmationTokenId: string, returnUrl: string): Promise<Stripe.PaymentIntent> {
+    async confirmPaymentIntent(paymentIntentId: string, confirmationTokenId: string, returnUrl: string, surcharged: boolean): Promise<Stripe.PaymentIntent> {
         return this.stripe.paymentIntents.confirm(paymentIntentId, {
             confirmation_token: confirmationTokenId,
             return_url: returnUrl,
-        });
+        }, surcharged ? { apiVersion: StripeService.SURCHARGE_API_VERSION } : undefined);
     }
 
     async cancelPaymentIntent(paymentIntentId: string): Promise<void> {
