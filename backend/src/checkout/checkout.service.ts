@@ -5,7 +5,7 @@ import { CheckoutRepository } from './checkout.repository';
 import { StripeService, INVOICE_SOURCE_TAG } from 'src/services/stripe.service';
 import { SendSlackMessageDto, PayDto, PrepareInvoiceDto, PaymentMethodChoice } from './dto';
 import { ErrorInfo, SlackService } from 'src/common/slack.service';
-import { SurchargeService, SurchargeQuote, PaymentPlan } from './surcharge.service';
+import { SurchargeService, SurchargeQuote, PaymentPlan, isSurchargeBypassed } from './surcharge.service';
 
 export interface PreparedInvoice {
     quote: SurchargeQuote;
@@ -52,6 +52,7 @@ export class CheckoutService {
             deactivatedLink: zohoRecord.Deactivated_Link || null,
             microdepositUrl: zohoRecord.Microdeposit_URL || {},
             zipCode: CheckoutService.normalizeZipCode(zohoRecord.Zip_Code),
+            bypassCcSurcharge: zohoRecord.Bypass_CC_Surcharge || null,
         };
 
         try {
@@ -95,12 +96,15 @@ export class CheckoutService {
         const zohoRecord = await this.zohoService.getRecordById(recordId);
 
         // The row (and its invoice items) is created from Zoho on the first visit. Later visits only refresh
-        // the zip code, so the due invoice and payment fields stored on the row are never overwritten.
+        // the zip code and the surcharge bypass flag, so the due invoice and payment fields stored on the row are never overwritten.
         const existing = await this.checkoutRepository.getCheckoutWithItems(recordId);
         if (!existing || existing.invoiceItems.length === 0) {
             await this.getRecordById(zohoRecord);
         } else {
-            await this.checkoutRepository.updateCheckout(recordId, { zipCode: CheckoutService.normalizeZipCode(zohoRecord.Zip_Code) });
+            await this.checkoutRepository.updateCheckout(recordId, {
+                zipCode: CheckoutService.normalizeZipCode(zohoRecord.Zip_Code),
+                bypassCcSurcharge: zohoRecord.Bypass_CC_Surcharge || null,
+            });
         }
 
         // zipCode (normalized) is sent to Stripe by the frontend as the card billing ZIP instead of asking for it.
@@ -355,6 +359,7 @@ export class CheckoutService {
                     surcharge: quote.surcharge,
                     surchargeRate: quote.surchargeRate,
                     yeeldTransactionId: quote.yeeldTransactionId,
+                    surchargeDisclosure: !isSurchargeBypassed(record),
                 });
             }
             this.logger.log(`Created due invoice ${invoice.id} for record ${recordId} (${plan.kind}, total ${quote.total})`);

@@ -36,6 +36,8 @@ interface CheckoutFormProps {
     email: string;
     /** Zoho zip code, sent to Stripe as the billing ZIP so the Payment Element does not ask for one. */
     zipCode: string | null;
+    /** Zoho Bypass_CC_Surcharge = Yes: hide the surcharge disclosure. */
+    bypassCcSurcharge: boolean;
     method: PaymentMethodChoice;
     status: PaymentStatusApi;
     yeeldTransactionIdRef: React.MutableRefObject<string | null>;
@@ -286,7 +288,7 @@ const usePaymentStatus = (recordId: string) => {
 
 /** The Stripe form for the chosen method, then (card only, with or without a surcharge) the review. */
 const CheckoutForm: React.FC<CheckoutFormProps> = ({
-    recordId, email, zipCode, method, status, yeeldTransactionIdRef, onChangeMethod, onInvoicePrepared, onInvoicePrepareFailed,
+    recordId, email, zipCode, bypassCcSurcharge, method, status, yeeldTransactionIdRef, onChangeMethod, onInvoicePrepared, onInvoicePrepareFailed,
 }) => {
     // Zoho is the only source of the ZIP (it also drives the surcharge), so Stripe's own Country/ZIP
     // fields are hidden and the Zoho values are passed instead. Without a Zoho ZIP, Stripe asks as before.
@@ -468,7 +470,7 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({
                         }}
                     />
                 </div>
-                {method === 'card' && (
+                {method === 'card' && !bypassCcSurcharge && (
                     <p className="mt-3 text-xs text-gray-500 leading-relaxed">
                         {SURCHARGE_DISCLOSURE} The exact amount is shown before you pay.
                     </p>
@@ -561,7 +563,7 @@ const PaymentMethodSelector: React.FC<{
 );
 
 const StripeCheckout: React.FC = () => {
-    const { recordId, company, amount, email, zipCode, error, isLoading, invoiceType } = useCheckoutContext();
+    const { recordId, company, amount, email, zipCode, bypassCcSurcharge, error, isLoading, invoiceType } = useCheckoutContext();
     const amountInCents = Math.round(Number(amount) * 100);
     const hasValidAmount = Number.isFinite(amountInCents) && amountInCents > 0;
     const startsSubscription = SUBSCRIPTION_INVOICE_TYPES.includes(invoiceType ?? '');
@@ -767,6 +769,7 @@ const StripeCheckout: React.FC = () => {
                                         recordId={recordId}
                                         email={email || ''}
                                         zipCode={zipCode}
+                                        bypassCcSurcharge={bypassCcSurcharge}
                                         method={method}
                                         status={status}
                                         yeeldTransactionIdRef={yeeldTransactionIdRef}

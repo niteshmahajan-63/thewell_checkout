@@ -10,6 +10,8 @@ interface CheckoutContextType {
   company: string | null
   email: string | null
   zipCode: string | null
+  /** Zoho Bypass_CC_Surcharge = Yes: no credit card surcharge for this client. */
+  bypassCcSurcharge: boolean
   error: string | null
   completed: boolean | null
   setCompleted: (completed: boolean | null) => void

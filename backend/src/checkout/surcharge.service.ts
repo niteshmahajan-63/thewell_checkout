@@ -6,6 +6,11 @@ import { YeeldService, YeeldSurchargeResult } from '../services/yeeld.service';
 export const SURCHARGE_UNAVAILABLE_MESSAGE =
 	'We could not calculate the credit card surcharge right now. Please try again, or pay with a debit card, ACH or bank transfer.';
 
+/** Zoho `Bypass_CC_Surcharge` (saved on the row as bypassCcSurcharge): "Yes" means this client is never surcharged. */
+export function isSurchargeBypassed(record: { bypassCcSurcharge?: string | null } | null | undefined): boolean {
+	return String(record?.bypassCcSurcharge ?? '').trim().toLowerCase() === 'yes';
+}
+
 export interface SurchargeQuote {
 	baseAmount: number;
 	surcharge: number;
@@ -108,7 +113,10 @@ export class SurchargeService {
 		const token = await this.stripeService.retrieveConfirmationToken(confirmationTokenId);
 		const preview = token.payment_method_preview;
 
-		if (!this.isCreditCard(preview)) {
+		if (!this.isCreditCard(preview) || isSurchargeBypassed(record)) {
+			if (isSurchargeBypassed(record) && this.isCreditCard(preview)) {
+				this.logger.log(`Surcharge bypassed for record ${record.zohoRecordId} (Zoho Bypass_CC_Surcharge = Yes)`);
+			}
 			return { ...SurchargeService.baseQuote(plan), paymentMethodType: preview?.type ?? null };
 		}
 

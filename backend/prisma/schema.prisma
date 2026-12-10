@@ -33,6 +33,7 @@ model CheckoutClient {
   microdepositUrl           Json?                  @map("microdeposit_url")
   subscriptionScheduled     String?                @map("subscription_scheduled")
   zipCode                   String?                @map("zip_code")
+  bypassCcSurcharge         String?                @map("bypass_cc_surcharge")
   yeeldTransactionId        String?                @map("yeeld_transaction_id")
   surchargeAmount           Decimal?               @map("surcharge_amount") @db.Decimal(10, 2)
   surchargePercentage       Decimal?               @map("surcharge_percentage") @db.Decimal(5, 2)

@@ -9,10 +9,13 @@ export const INVOICE_SOURCE_TAG = 'checkout-surcharge';
  * Setting a footer replaces the Dashboard's default footer, so its Terms of Service line is repeated here,
  * followed by the credit card surcharge disclosure shown on the payment page (StripeCheckout.tsx).
  */
+const INVOICE_TERMS_LINE = 'Payment of invoice indicates agreement to our Terms of Service: https://thewell.solutions/terms-of-service/';
 export const INVOICE_FOOTER = [
-    'Payment of invoice indicates agreement to our Terms of Service: https://thewell.solutions/terms-of-service/',
+    INVOICE_TERMS_LINE,
     'Credit cards only: a surcharge of up to 3% may apply and does not exceed our cost of card acceptance. No surcharge for debit cards, ACH or bank transfer.',
 ].join('\n\n');
+/** Footer for clients whose surcharge is bypassed in Zoho (Bypass_CC_Surcharge = Yes): no surcharge disclosure. */
+export const INVOICE_FOOTER_NO_SURCHARGE = INVOICE_TERMS_LINE;
 
 export interface InvoiceLine {
     amount: number;
@@ -108,15 +111,17 @@ export class StripeService {
         surcharge: number;
         surchargeRate: number | null;
         yeeldTransactionId: string | null;
+        /** false for clients with Bypass_CC_Surcharge = Yes: the footer leaves out the surcharge disclosure. */
+        surchargeDisclosure?: boolean;
     }): Promise<Stripe.Invoice> {
-        const { recordId, customerId, lines, surcharge, surchargeRate, yeeldTransactionId } = params;
+        const { recordId, customerId, lines, surcharge, surchargeRate, yeeldTransactionId, surchargeDisclosure = true } = params;
         try {
             const invoice = await this.stripe.invoices.create({
                 customer: customerId,
                 collection_method: 'send_invoice',
                 days_until_due: 0,
                 auto_advance: false,
-                footer: INVOICE_FOOTER,
+                footer: surchargeDisclosure ? INVOICE_FOOTER : INVOICE_FOOTER_NO_SURCHARGE,
                 metadata: StripeService.invoiceMetadata(recordId, yeeldTransactionId),
                 payment_settings: {
                     payment_method_types: StripeService.INVOICE_PAYMENT_METHOD_TYPES,

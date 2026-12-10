@@ -10,6 +10,7 @@ export const useCheckout = (recordId: string) => {
     const [company, setCompany] = useState<string | null>(null)
     const [email, setEmail] = useState<string | null>(null)
     const [zipCode, setZipCode] = useState<string | null>(null)
+    const [bypassCcSurcharge, setBypassCcSurcharge] = useState(false)
     const [isLoading, setIsLoading] = useState(true)
     const [error, setError] = useState<string | null>(null)
 
@@ -37,6 +38,7 @@ export const useCheckout = (recordId: string) => {
             setCompany(record.Company_Name || null)
             setEmail(record.Customer_Email || null)
             setZipCode(record.zipCode || null)
+            setBypassCcSurcharge(String(record.Bypass_CC_Surcharge ?? '').trim().toLowerCase() === 'yes')
             setinvoiceType(record.Invoice_Type || null)
             if(record.Payment_Status === 'succeeded') {
                 setCompleted(true)
@@ -67,6 +69,7 @@ export const useCheckout = (recordId: string) => {
         company,
         email,
         zipCode,
+        bypassCcSurcharge,
         invoiceType,
         completed,
         setCompleted,
