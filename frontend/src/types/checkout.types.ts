@@ -5,8 +5,6 @@ export interface CheckoutRecordResponse {
     statusCode: number;
     data: {
         record: CheckoutRecord;
-        client_secret: string;
-        invoice: boolean;
     };
 }
 
@@ -24,6 +22,12 @@ export interface CheckoutRecord {
     Invoice_Type: string;
     Company_Name: string;
     Customer_Email: string;
+    /** Zoho Zip_Code, normalized by the backend (leading zeros restored). */
+    zipCode: string | null;
+    /** Zoho "Yes" / "No": "Yes" turns the credit card surcharge off for this client. */
+    Bypass_CC_Surcharge?: string | null;
+    /** Set by the backend: true when this client gets no credit card surcharge (Zoho Bypass_CC_Surcharge = Yes, or an old link). */
+    surchargeBypassed?: boolean;
     dbId: string;
     Invoiced_Items: InvoicedItems[];
     Deactivated_Link: string;
@@ -69,4 +73,45 @@ export interface PaymentStatusResponse {
     data: {
         status: string;
     };
+}
+
+export interface SurchargeQuote {
+    baseAmount: number;
+    surcharge: number;
+    total: number;
+    surchargeRate: number | null;
+    yeeldTransactionId: string | null;
+}
+
+export type PaymentMethodChoice = 'card' | 'us_bank_account' | 'customer_balance';
+
+/** Whether a due invoice is kept for card, and for ACH/bank transfer (they share one). */
+export interface DueInvoices {
+    card: boolean;
+    bank: boolean;
+}
+
+export interface PrepareInvoiceRequest {
+    recordId: string;
+    method: PaymentMethodChoice;
+    confirmationTokenId?: string;
+    yeeldTransactionId?: string;
+}
+
+export interface PreparedInvoice {
+    quote: SurchargeQuote;
+    invoiceId: string;
+}
+
+export interface PayRequest {
+    recordId: string;
+    confirmationTokenId: string;
+    yeeldTransactionId?: string;
+    expectedSurcharge: number;
+    returnUrl: string;
+}
+
+export interface PayResult {
+    clientSecret: string;
+    status: string;
 }

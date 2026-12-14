@@ -4,6 +4,7 @@ import { AppModule } from './app.module';
 import * as express from 'express';
 import { SlackService } from './common/slack.service';
 import { GlobalExceptionFilter } from './common/global-exception.filter';
+import { getCorsOrigins } from './common/cors';
 
 async function bootstrap() {
 	const logger = new Logger('Bootstrap');
@@ -18,10 +19,7 @@ async function bootstrap() {
 	app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 	app.enableCors({
-		origin: [
-			"http://localhost:8080",
-			"https://checkout.thewell.solutions"
-		],
+		origin: getCorsOrigins(),
 		credentials: true,
 	});
 

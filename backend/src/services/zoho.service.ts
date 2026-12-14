@@ -1,4 +1,4 @@
-import { Injectable, Logger, InternalServerErrorException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, InternalServerErrorException, BadRequestException, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { HttpService } from '@nestjs/axios';
 import { firstValueFrom } from 'rxjs';
@@ -109,8 +109,9 @@ export class ZohoService {
 				throw new InternalServerErrorException('Authentication failed with Zoho Creator');
 			}
 
-			if (error.response?.status === 404) {
-				throw new BadRequestException('Record not found or invalid parameters');
+			// Zoho returns code 9290 when the record ID does not exist in the report
+			if (error.response?.status === 404 || error.response?.data?.code === 9290) {
+				throw new NotFoundException('Record not found');
 			}
 
 			throw new InternalServerErrorException('Failed to fetch record from Zoho Creator');

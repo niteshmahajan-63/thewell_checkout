@@ -2,7 +2,6 @@ import { useEffect, useCallback, useState } from 'react'
 import { getCheckoutByRecordId } from '../services/checkoutService'
 
 export const useCheckout = (recordId: string) => {
-    const [clientSecret, setClientSecret] = useState<string | null>(null)
     const [invoiceType, setinvoiceType] = useState<string | null>(null)
     const [deactivatedLink, setDeactivatedLink] = useState<string | null>(null)
     const [nextAction, setnextAction] = useState(false);
@@ -10,9 +9,10 @@ export const useCheckout = (recordId: string) => {
     const [amount, setAmount] = useState<string | null>(null)
     const [company, setCompany] = useState<string | null>(null)
     const [email, setEmail] = useState<string | null>(null)
+    const [zipCode, setZipCode] = useState<string | null>(null)
+    const [bypassCcSurcharge, setBypassCcSurcharge] = useState(false)
     const [isLoading, setIsLoading] = useState(true)
     const [error, setError] = useState<string | null>(null)
-    const [invoiceBtn, setInvoiceBtn] = useState(false)
 
     const loadCheckoutData = useCallback(async () => {
         if (!recordId || recordId.trim() === '') return
@@ -37,15 +37,20 @@ export const useCheckout = (recordId: string) => {
             }
             setCompany(record.Company_Name || null)
             setEmail(record.Customer_Email || null)
-            setClientSecret(response.data.client_secret || null)
+            setZipCode(record.zipCode || null)
+            // Computed by the backend: Zoho Bypass_CC_Surcharge = Yes, or an old link (created before the cutoff).
+            setBypassCcSurcharge(record.surchargeBypassed === true)
             setinvoiceType(record.Invoice_Type || null)
             if(record.Payment_Status === 'succeeded') {
                 setCompleted(true)
             }
-            if(response.data.invoice === true) {
-                setInvoiceBtn(true)
-            }
         } catch (error) {
+            // Record doesn't exist in Zoho -> treat the link as expired
+            if ((error as { notFound?: boolean })?.notFound) {
+                setDeactivatedLink("true")
+                return
+            }
+            console.error('Failed to load checkout data:', error)
             setError(error instanceof Error ? error.message : 'Failed to load checkout data')
         } finally {
             setIsLoading(false)
@@ -64,13 +69,13 @@ export const useCheckout = (recordId: string) => {
         amount,
         company,
         email,
-        clientSecret,
+        zipCode,
+        bypassCcSurcharge,
         invoiceType,
         completed,
         setCompleted,
         loadCheckoutData,
         nextAction,
         setnextAction,
-        invoiceBtn
     }
 }

@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Logger, Post, Query } from '@nestjs/common';
 import { ApiResponse, createSuccessResponse } from 'src/common/utils';
-import { CheckoutService } from './checkout.service';
-import { CheckPaymentStatusDto, GetRecordByIdDto, SendSlackMessageDto } from './dto';
+import { CheckoutService, PreparedInvoice } from './checkout.service';
+import { CheckPaymentStatusDto, DownloadDueInvoiceDto, GetRecordByIdDto, PayDto, PrepareInvoiceDto, SendSlackMessageDto } from './dto';
 
 @Controller('api/checkout')
 export class CheckoutController {
@@ -24,6 +24,32 @@ export class CheckoutController {
 			);
         } catch (error) {
             this.logger.error(`Failed to fetch record for ${recordId}:`, error.message);
+            throw error;
+        }
+    }
+
+    @Post('prepare-invoice')
+    async prepareInvoice(
+        @Body() dto: PrepareInvoiceDto,
+    ): Promise<ApiResponse<PreparedInvoice>> {
+        try {
+            const result = await this.checkoutService.prepareInvoice(dto);
+            return createSuccessResponse(result, 'Invoice prepared successfully');
+        } catch (error) {
+            this.logger.error(`Failed to prepare invoice for record ${dto.recordId}:`, error.message);
+            throw error;
+        }
+    }
+
+    @Post('pay')
+    async pay(
+        @Body() dto: PayDto,
+    ): Promise<ApiResponse<{ clientSecret: string; status: string }>> {
+        try {
+            const result = await this.checkoutService.pay(dto);
+            return createSuccessResponse(result, 'Payment submitted successfully');
+        } catch (error) {
+            this.logger.error(`Failed to pay for record ${dto.recordId}:`, error.message);
             throw error;
         }
     }
@@ -57,16 +83,29 @@ export class CheckoutController {
 		}
 	}
 
+	@Get('due-invoices')
+	async getDueInvoices(
+		@Query() query: GetRecordByIdDto
+	): Promise<ApiResponse<{ card: boolean; bank: boolean }>> {
+		try {
+			const result = await this.checkoutService.getDueInvoices(query.recordId);
+			return createSuccessResponse(result, 'Due invoices retrieved successfully');
+		} catch (error) {
+			this.logger.error(`Failed to get due invoices for record ${query.recordId}:`, error.message);
+			throw error;
+		}
+	}
+
 	@Get('download-due-invoice')
 	async downloadDueInvoice(
-		@Query() query: GetRecordByIdDto
+		@Query() query: DownloadDueInvoiceDto
 	): Promise<ApiResponse<string>> {
-		const { recordId } = query;
+		const { recordId, method } = query;
 
 		this.logger.log(`Downloading due invoice for record: ${recordId}`);
 
 		try {
-			const pandadocSessionId = await this.checkoutService.downloadDueInvoice(recordId);
+			const pandadocSessionId = await this.checkoutService.downloadDueInvoice(recordId, method);
 			return createSuccessResponse(pandadocSessionId, 'Due invoice downloaded successfully');
 		} catch (error) {
 			this.logger.error(`Failed to download due invoice for record ${recordId}:`, error.message);

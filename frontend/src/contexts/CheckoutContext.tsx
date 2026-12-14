@@ -4,12 +4,14 @@ import { useCheckout } from '../hooks/useCheckout'
 
 interface CheckoutContextType {
   recordId: string
-  clientSecret: string | null
   invoiceType: string | null
   deactivatedLink: string | null
   amount: string | null
   company: string | null
   email: string | null
+  zipCode: string | null
+  /** Zoho Bypass_CC_Surcharge = Yes: no credit card surcharge for this client. */
+  bypassCcSurcharge: boolean
   error: string | null
   completed: boolean | null
   setCompleted: (completed: boolean | null) => void
@@ -17,7 +19,6 @@ interface CheckoutContextType {
   setnextAction: (nextAction: boolean) => void
   isLoading: boolean
   loadCheckoutData: () => Promise<void>
-  invoiceBtn: boolean
 }
 
 interface CheckoutProviderProps {
