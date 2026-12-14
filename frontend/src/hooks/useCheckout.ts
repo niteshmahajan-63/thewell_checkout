@@ -38,7 +38,8 @@ export const useCheckout = (recordId: string) => {
             setCompany(record.Company_Name || null)
             setEmail(record.Customer_Email || null)
             setZipCode(record.zipCode || null)
-            setBypassCcSurcharge(String(record.Bypass_CC_Surcharge ?? '').trim().toLowerCase() === 'yes')
+            // Computed by the backend: Zoho Bypass_CC_Surcharge = Yes, or an old link (created before the cutoff).
+            setBypassCcSurcharge(record.surchargeBypassed === true)
             setinvoiceType(record.Invoice_Type || null)
             if(record.Payment_Status === 'succeeded') {
                 setCompleted(true)

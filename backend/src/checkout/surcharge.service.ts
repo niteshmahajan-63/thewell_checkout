@@ -4,11 +4,56 @@ import { StripeService, InvoiceLine } from '../services/stripe.service';
 import { YeeldService, YeeldSurchargeResult } from '../services/yeeld.service';
 
 export const SURCHARGE_UNAVAILABLE_MESSAGE =
-	'We could not calculate the credit card surcharge right now. Please try again, or pay with a debit card, ACH or bank transfer.';
+	'We apologize but this invoice is not currently available. Please check back later today.';
 
-/** Zoho `Bypass_CC_Surcharge` (saved on the row as bypassCcSurcharge): "Yes" means this client is never surcharged. */
-export function isSurchargeBypassed(record: { bypassCcSurcharge?: string | null } | null | undefined): boolean {
-	return String(record?.bypassCcSurcharge ?? '').trim().toLowerCase() === 'yes';
+/**
+ * Links whose Zoho record was created before this moment are "old links" and are never surcharged.
+ * US Central (America/Chicago) wall-clock time, the same timezone Zoho `Added_Time` is in.
+ * Compared as a sortable "yyyy-MM-dd HH:mm:ss" string, so no timezone conversion is needed.
+ */
+export const OLD_LINK_CUTOFF = '2026-12-14 00:00:00';
+
+const ZOHO_MONTHS: Record<string, string> = {
+	jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
+	jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
+};
+
+const oldLinkLogger = new Logger('SurchargeBypass');
+
+/** Zoho "14-Dec-2026 00:27:12" -> "2026-12-14 00:27:12"; null when the value does not match that format. */
+export function parseZohoDateTime(value: string | null | undefined): string | null {
+	// Tolerant of 1-digit day/hour and extra whitespace; anything else (e.g. AM/PM) returns null.
+	const match = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})$/.exec(String(value ?? '').trim());
+	if (!match) return null;
+	const [, day, monthName, year, hours, minutes, seconds] = match;
+	const month = ZOHO_MONTHS[monthName.toLowerCase()];
+	if (!month) return null;
+	return `${year}-${month}-${day.padStart(2, '0')} ${hours.padStart(2, '0')}:${minutes}:${seconds}`;
+}
+
+/**
+ * True when the Zoho record was added before OLD_LINK_CUTOFF. A missing or unparseable
+ * Added_Time is not treated as old, so the surcharge applies (logged as a warning).
+ * Note: the checkout Zoho report does not return Added_Time yet, so until it does every link is "new".
+ */
+export function isOldLink(record: { zohoAddedTime?: string | null } | null | undefined): boolean {
+	const addedTime = parseZohoDateTime(record?.zohoAddedTime);
+	if (!addedTime) {
+		oldLinkLogger.warn(`Zoho Added_Time missing or unparseable (${JSON.stringify(record?.zohoAddedTime ?? null)}); treating the link as new`);
+		return false;
+	}
+	return addedTime < OLD_LINK_CUTOFF;
+}
+
+/**
+ * No surcharge for this client: Zoho `Bypass_CC_Surcharge` (saved as bypassCcSurcharge) is "Yes",
+ * or the link is an old link (Zoho Added_Time, saved as zohoAddedTime, before OLD_LINK_CUTOFF).
+ */
+export function isSurchargeBypassed(
+	record: { bypassCcSurcharge?: string | null; zohoAddedTime?: string | null } | null | undefined,
+): boolean {
+	if (String(record?.bypassCcSurcharge ?? '').trim().toLowerCase() === 'yes') return true;
+	return isOldLink(record);
 }
 
 export interface SurchargeQuote {
@@ -113,9 +158,11 @@ export class SurchargeService {
 		const token = await this.stripeService.retrieveConfirmationToken(confirmationTokenId);
 		const preview = token.payment_method_preview;
 
-		if (!this.isCreditCard(preview) || isSurchargeBypassed(record)) {
-			if (isSurchargeBypassed(record) && this.isCreditCard(preview)) {
-				this.logger.log(`Surcharge bypassed for record ${record.zohoRecordId} (Zoho Bypass_CC_Surcharge = Yes)`);
+		const isCredit = this.isCreditCard(preview);
+		const bypassed = isCredit && isSurchargeBypassed(record);
+		if (!isCredit || bypassed) {
+			if (bypassed) {
+				this.logger.log(`Surcharge bypassed for record ${record.zohoRecordId} (Zoho Bypass_CC_Surcharge = Yes or old link)`);
 			}
 			return { ...SurchargeService.baseQuote(plan), paymentMethodType: preview?.type ?? null };
 		}

@@ -62,7 +62,7 @@ const SURCHARGE_DISCLOSURE =
     'Credit cards only: a surcharge of up to 3% may apply and does not exceed our cost of card acceptance. No surcharge for debit cards, ACH or bank transfer.';
 
 const SURCHARGE_UNAVAILABLE_MESSAGE =
-    'We could not calculate the credit card surcharge right now. Please try again, or pay with a debit card, ACH or bank transfer.';
+    'We apologize but this invoice is not currently available. Please check back later today.';
 
 const paymentErrorMessage = (err: unknown): string => {
     if (err instanceof ApiRequestError && err.status === 503) {

@@ -53,6 +53,7 @@ export class CheckoutService {
             microdepositUrl: zohoRecord.Microdeposit_URL || {},
             zipCode: CheckoutService.normalizeZipCode(zohoRecord.Zip_Code),
             bypassCcSurcharge: zohoRecord.Bypass_CC_Surcharge || null,
+            zohoAddedTime: zohoRecord.Added_Time || null,
         };
 
         try {
@@ -104,11 +105,19 @@ export class CheckoutService {
             await this.checkoutRepository.updateCheckout(recordId, {
                 zipCode: CheckoutService.normalizeZipCode(zohoRecord.Zip_Code),
                 bypassCcSurcharge: zohoRecord.Bypass_CC_Surcharge || null,
+                zohoAddedTime: zohoRecord.Added_Time || null,
             });
         }
 
+        // Computed from the fresh Zoho values (flag + Added_Time), not from the DB row. Note: a failed
+        // updateCheckout above (existing clients) is not caught, so get-record throws before reaching here.
+        const surchargeBypassed = isSurchargeBypassed({
+            bypassCcSurcharge: zohoRecord.Bypass_CC_Surcharge || null,
+            zohoAddedTime: zohoRecord.Added_Time || null,
+        });
+
         // zipCode (normalized) is sent to Stripe by the frontend as the card billing ZIP instead of asking for it.
-        return { record: { ...zohoRecord, zipCode: CheckoutService.normalizeZipCode(zohoRecord.Zip_Code) } };
+        return { record: { ...zohoRecord, zipCode: CheckoutService.normalizeZipCode(zohoRecord.Zip_Code), surchargeBypassed } };
     }
 
     /**

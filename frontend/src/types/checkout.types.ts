@@ -26,6 +26,8 @@ export interface CheckoutRecord {
     zipCode: string | null;
     /** Zoho "Yes" / "No": "Yes" turns the credit card surcharge off for this client. */
     Bypass_CC_Surcharge?: string | null;
+    /** Set by the backend: true when this client gets no credit card surcharge (Zoho Bypass_CC_Surcharge = Yes, or an old link). */
+    surchargeBypassed?: boolean;
     dbId: string;
     Invoiced_Items: InvoicedItems[];
     Deactivated_Link: string;
