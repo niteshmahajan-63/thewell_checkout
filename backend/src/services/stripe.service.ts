@@ -6,16 +6,11 @@ export const INVOICE_SOURCE_TAG = 'checkout-surcharge';
 
 /**
  * Footer of the invoices this flow creates; Stripe prints it on the invoice PDF and the receipt PDF.
- * Setting a footer replaces the Dashboard's default footer, so its Terms of Service line is repeated here,
- * followed by the credit card surcharge disclosure shown on the payment page (StripeCheckout.tsx).
+ * It is the credit card surcharge disclosure shown on the payment page (StripeCheckout.tsx). Invoices of
+ * clients whose surcharge is bypassed (Bypass_CC_Surcharge = Yes) are created without a footer, so they
+ * fall back to the Stripe Dashboard's default footer, if one is set.
  */
-const INVOICE_TERMS_LINE = 'Payment of invoice indicates agreement to our Terms of Service: https://thewell.solutions/terms-of-service/';
-export const INVOICE_FOOTER = [
-    INVOICE_TERMS_LINE,
-    'Credit cards only: a surcharge of up to 3% may apply and does not exceed our cost of card acceptance. No surcharge for debit cards, ACH or bank transfer.',
-].join('\n\n');
-/** Footer for clients whose surcharge is bypassed in Zoho (Bypass_CC_Surcharge = Yes): no surcharge disclosure. */
-export const INVOICE_FOOTER_NO_SURCHARGE = INVOICE_TERMS_LINE;
+export const INVOICE_FOOTER = 'Credit cards only: a surcharge of up to 3% may apply and does not exceed our cost of card acceptance. No surcharge for debit cards, ACH or bank transfer.';
 
 export interface InvoiceLine {
     amount: number;
@@ -121,7 +116,7 @@ export class StripeService {
                 collection_method: 'send_invoice',
                 days_until_due: 0,
                 auto_advance: false,
-                footer: surchargeDisclosure ? INVOICE_FOOTER : INVOICE_FOOTER_NO_SURCHARGE,
+                ...(surchargeDisclosure ? { footer: INVOICE_FOOTER } : {}),
                 metadata: StripeService.invoiceMetadata(recordId, yeeldTransactionId),
                 payment_settings: {
                     payment_method_types: StripeService.INVOICE_PAYMENT_METHOD_TYPES,
