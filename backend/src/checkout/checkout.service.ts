@@ -122,8 +122,11 @@ export class CheckoutService {
 
     /**
      * Creates (or keeps) the due invoice once the customer has chosen a payment method.
-     * Card needs a ConfirmationToken so the credit card surcharge can be quoted; ACH and
-     * bank transfer are never surcharged and use the base amount.
+     * Card with a ConfirmationToken quotes the credit card surcharge. Card without a token (called when
+     * the card screen opens, so the invoice can be downloaded before card entry) keeps the open card
+     * invoice if there is one (it may already carry a surcharge from an earlier visit), otherwise it
+     * prepares a card invoice at the base amount; entering a credit card later replaces it.
+     * ACH and bank transfer are never surcharged and use the base amount.
      */
     async prepareInvoice(dto: PrepareInvoiceDto): Promise<PreparedInvoice> {
         return this.withRecordLock(dto.recordId, () => this.prepareInvoiceLocked(dto));
@@ -131,9 +134,6 @@ export class CheckoutService {
 
     private async prepareInvoiceLocked(dto: PrepareInvoiceDto): Promise<PreparedInvoice> {
         const { recordId, method, confirmationTokenId } = dto;
-        if (method === 'card' && !confirmationTokenId) {
-            throw new BadRequestException('Card details are required to prepare the invoice.');
-        }
 
         const record = await this.getPaymentRecord(recordId);
         CheckoutService.assertNotPaid(record);
@@ -143,6 +143,24 @@ export class CheckoutService {
             throw new BadRequestException('Bank transfer is not available for this payment.');
         }
 
+        if (method === 'card' && !confirmationTokenId) {
+            // The frontend uses this result only for invoiceId (to offer the download), never for the amount;
+            // the amount is quoted again once the card is entered.
+            const baseQuote = SurchargeService.baseQuote(plan);
+            if (record.cardInvoiceId) {
+                const cardInvoice = await this.stripeService.getInvoice(record.cardInvoiceId);
+                if (cardInvoice.status === 'open' && cardInvoice.metadata?.source === INVOICE_SOURCE_TAG) {
+                    const kept = CheckoutService.keptCardInvoiceQuote(record, plan, cardInvoice, baseQuote);
+                    if (kept) {
+                        // Left untouched: the final total is settled once the card is entered.
+                        return { quote: kept, invoiceId: cardInvoice.id };
+                    }
+                }
+            }
+            const { invoice } = await this.ensureInvoice(record, plan, baseQuote, 'card');
+            return { quote: baseQuote, invoiceId: invoice.id };
+        }
+
         const quote = method === 'card'
             ? await this.surchargeService.quote(record, plan, confirmationTokenId, dto.yeeldTransactionId)
             : SurchargeService.baseQuote(plan);
@@ -150,6 +168,50 @@ export class CheckoutService {
         const { invoice } = await this.ensureInvoice(record, plan, quote, method === 'card' ? 'card' : 'bank');
         return { quote, invoiceId: invoice.id };
     }
+
+    /**
+     * Whether the open card invoice can still be offered before card entry, and the quote matching it.
+     * It must be of the plan's kind (one-time invoice vs subscription first invoice). Kept when it is at the
+     * base total, or (client not bypassed) when its non-surcharge lines add up to the current base amount and
+     * only a credit card surcharge line was added on top. Otherwise null: the invoice is stale (bypass turned
+     * on, items or prices changed) and gets replaced.
+     */
+    private static keptCardInvoiceQuote(
+        record: any,
+        plan: PaymentPlan,
+        invoice: Stripe.Invoice,
+        baseQuote: SurchargeQuote,
+    ): SurchargeQuote | null {
+        const sameKind = (StripeService.invoiceSubscriptionId(invoice) !== null) === (plan.kind === 'subscription');
+        if (!sameKind) {
+            return null;
+        }
+        if (invoice.amount_due === baseQuote.total) {
+            return baseQuote;
+        }
+        const lines = invoice.lines?.data;
+        if (!lines?.length || invoice.lines.has_more || isSurchargeBypassed(record)) {
+            return null;
+        }
+        const isSurchargeLine = (line: Stripe.InvoiceLineItem) =>
+            (line.description ?? '').startsWith(CheckoutService.SURCHARGE_LINE_PREFIX);
+        const baseFee = lines.filter((line) => !isSurchargeLine(line)).reduce((sum, line) => sum + line.amount, 0);
+        const surcharge = lines.filter(isSurchargeLine).reduce((sum, line) => sum + line.amount, 0);
+        if (baseFee !== baseQuote.baseAmount || surcharge <= 0 || invoice.amount_due !== baseFee + surcharge) {
+            return null;
+        }
+        return {
+            baseAmount: baseFee,
+            surcharge,
+            total: invoice.amount_due,
+            surchargeRate: record.surchargePercentage != null ? Number(record.surchargePercentage) : null,
+            yeeldTransactionId: invoice.metadata?.yeeldTransactionId ?? null,
+            paymentMethodType: 'card',
+        };
+    }
+
+    /** Start of the surcharge line description on invoices from StripeService (surchargeDescription). */
+    private static readonly SURCHARGE_LINE_PREFIX = 'Credit card surcharge';
 
     /**
      * Pays with a ConfirmationToken from the deferred Payment Element.
